@@ -9,22 +9,42 @@ import Darwin
 struct NTRPacketHeader {
     let frameId: UInt8
     let isLastPacket: Bool
-    let screen: UInt8  // 1 = top screen, 0 = bottom screen
+    let screen: UInt8  // 0 = bottom screen, 1 = top screen (from lower 4 bits of flags)
     let packetNumber: UInt8
     
+    init(frameId: UInt8, isLastPacket: Bool, screen: UInt8, packetNumber: UInt8) {
+        self.frameId = frameId
+        self.isLastPacket = isLastPacket
+        self.screen = screen
+        self.packetNumber = packetNumber
+    }
+    
     init(from data: Data) {
-        let header = data.withUnsafeBytes { $0.load(as: UInt32.self) }
-        // Based on the logs, the structure appears to be:
-        // Byte 0: Frame ID (0xD5, 0xD6, 0xD7, etc.)
-        // Byte 1: Flags (0x01 = last packet, 0x00 = not last, 0x11 = last packet)
-        // Byte 2: Screen (0x02 = bottom screen)
-        // Byte 3: Packet number (0x00, 0x01, 0x02, etc.)
+        guard data.count >= 4 else {
+            // Fallback values
+            frameId = 0
+            isLastPacket = false
+            screen = 0
+            packetNumber = 0
+            return
+        }
         
-        frameId = UInt8((header >> 0) & 0xFF)  // First byte
-        let flags = UInt8((header >> 8) & 0xFF)  // Second byte
-        isLastPacket = (flags & 0x01) == 0x01 || (flags & 0x10) == 0x10  // Check both bit 0 and bit 4
-        screen = UInt8((header >> 16) & 0xFF)  // Third byte
-        packetNumber = UInt8((header >> 24) & 0xFF)  // Fourth byte
+        let bytes = Array(data.prefix(4))
+        
+        // Based on cuteNTR implementation:
+        // Byte 0: Frame ID
+        // Byte 1: Flags (lower 4 bits = screen, upper 4 bits = last packet flag)
+        // Byte 2: Unknown/unused
+        // Byte 3: Packet number
+        
+        frameId = bytes[0]
+        let flags = bytes[1]
+        let screenBits = flags & 0x0F  // Lower 4 bits = screen (0 = bottom, 1 = top)
+        let lastPacketBits = flags & 0xF0  // Upper 4 bits = last packet flag
+        
+        isLastPacket = (lastPacketBits == 0x10)  // 0x10 indicates last packet
+        screen = screenBits  // 0 = bottom screen, 1 = top screen
+        packetNumber = bytes[3]
     }
 }
 
@@ -45,6 +65,20 @@ class NTRClient: ObservableObject {
     private var lastBottomFrame: UIImage?
     private var topFrameCounter: Int = 0
     private var bottomFrameCounter: Int = 0
+    
+    // Track frame timing to prevent alternating issues
+    private var lastTopFrameTime: Date = Date()
+    private var lastBottomFrameTime: Date = Date()
+    
+    // Frame buffering to prevent flickering
+    private var frameBuffer: [UInt8: UIImage] = [:]
+    private var frameTimestamps: [UInt8: Date] = [:]
+    private let maxFrameAge: TimeInterval = 0.5 // 500ms
+    
+    // Frame synchronization
+    private var lastProcessedFrameId: UInt8 = 0
+    private var frameSequence: [UInt8] = []
+    private let maxFrameSequenceLength = 10
     
     // Connection settings
     @Published var ipAddress: String = "192.168.5.134"
@@ -649,18 +683,24 @@ class NTRClient: ObservableObject {
         let header = NTRPacketHeader(from: data)
         let jpegData = data.dropFirst(4)
         
+        // Debug: Show the flags breakdown
+        let flags = headerBytes[1]
+        let screenBits = flags & 0x0F
+        let lastPacketBits = flags & 0xF0
+        print("🔍 [DEBUG] Flags: 0x\(String(format: "%02X", flags)) (Screen: \(screenBits), LastPacket: 0x\(String(format: "%02X", lastPacketBits)))")
+        
         print("📊 [VIDEO] Parsed - Frame: \(header.frameId), Packet: \(header.packetNumber), Screen: \(header.screen), Last: \(header.isLastPacket), Data size: \(jpegData.count)")
         
         // Store packet in separate frame buffers for each screen like cuteNTR-OSX
         if header.screen == 1 {
-            // Top screen
+            // Top screen (1)
             if topFrameBuffer[header.frameId] == nil {
                 topFrameBuffer[header.frameId] = [:]
             }
             topFrameBuffer[header.frameId]?[header.packetNumber] = jpegData
             print("📱 [TOP] Stored packet \(header.packetNumber) for frame \(header.frameId)")
-        } else if header.screen == 2 {
-            // Bottom screen
+        } else if header.screen == 0 {
+            // Bottom screen (0)
             if bottomFrameBuffer[header.frameId] == nil {
                 bottomFrameBuffer[header.frameId] = [:]
             }
@@ -673,6 +713,8 @@ class NTRClient: ObservableObject {
         // Check if frame is complete (we have the last packet)
         if header.isLastPacket {
             print("🎯 [VIDEO] Last packet received for frame \(header.frameId) (screen \(header.screen))")
+            // Add to frame sequence for synchronization
+            addToFrameSequence(frameId: header.frameId)
             // Assemble frame immediately
             assembleAndDisplayFrame(frameId: header.frameId, screen: header.screen)
         }
@@ -683,7 +725,7 @@ class NTRClient: ObservableObject {
         let packets: [UInt8: Data]?
         if screen == 1 {
             packets = topFrameBuffer[frameId]
-        } else if screen == 2 {
+        } else if screen == 0 {
             packets = bottomFrameBuffer[frameId]
         } else {
             print("Unknown screen: \(screen)")
@@ -708,7 +750,7 @@ class NTRClient: ObservableObject {
         // Remove from appropriate buffer
         if screen == 1 {
             topFrameBuffer.removeValue(forKey: frameId)
-        } else if screen == 2 {
+        } else if screen == 0 {
             bottomFrameBuffer.removeValue(forKey: frameId)
         }
         
@@ -720,13 +762,16 @@ class NTRClient: ObservableObject {
             return
         }
         
-        // Check for JPEG header
+        // Check for JPEG header and footer (like cuteNTR)
         let jpegHeader = completeJpegData.prefix(2)
-        if jpegHeader != Data([0xFF, 0xD8]) {
-            print("❌ [FRAME] Invalid JPEG header: \(jpegHeader.map { String(format: "0x%02X", $0) })")
-            // Debug: Print first 16 bytes to see what we're getting
+        let jpegFooter = completeJpegData.suffix(2)
+        if jpegHeader != Data([0xFF, 0xD8]) || jpegFooter != Data([0xFF, 0xD9]) {
+            print("❌ [FRAME] Invalid JPEG format - Header: \(jpegHeader.map { String(format: "0x%02X", $0) }), Footer: \(jpegFooter.map { String(format: "0x%02X", $0) })")
+            // Debug: Print first and last 16 bytes to see what we're getting
             let firstBytes = completeJpegData.prefix(16)
+            let lastBytes = completeJpegData.suffix(16)
             print("🔍 [FRAME] First 16 bytes: \(firstBytes.map { String(format: "0x%02X", $0) })")
+            print("🔍 [FRAME] Last 16 bytes: \(lastBytes.map { String(format: "0x%02X", $0) })")
             return
         }
         
@@ -736,24 +781,48 @@ class NTRClient: ObservableObject {
                 let rotatedImage = self.fixImageRotation(image)
                 
                 // Store frame by screen separately like cuteNTR-OSX
+                let now = Date()
                 if screen == 1 {
                     self.lastTopFrame = rotatedImage
+                    self.lastTopFrameTime = now
                     self.topFrameCounter += 1
-                    print("📱 [TOP] Frame \(self.topFrameCounter) received and stored")
-                } else if screen == 2 {
+                    print("📱 [TOP] Frame \(self.topFrameCounter) received and stored at \(self.lastTopFrameTime)")
+                } else if screen == 0 {
                     self.lastBottomFrame = rotatedImage
+                    self.lastBottomFrameTime = now
                     self.bottomFrameCounter += 1
-                    print("📱 [BOTTOM] Frame \(self.bottomFrameCounter) received and stored")
+                    print("📱 [BOTTOM] Frame \(self.bottomFrameCounter) received and stored at \(self.lastBottomFrameTime)")
                 }
                 
+                // Store in frame buffer with timestamp
+                self.frameBuffer[frameId] = rotatedImage
+                self.frameTimestamps[frameId] = now
+                
                 // Create combined display showing both screens
-                if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame) {
+                // Use buffered frames to prevent flickering
+                let topTimeDiff = now.timeIntervalSince(self.lastTopFrameTime)
+                let bottomTimeDiff = now.timeIntervalSince(self.lastBottomFrameTime)
+                
+                // Clean up old frames from buffer
+                self.cleanupOldFrames(currentTime: now)
+                
+                // If we have both frames and they're recent (within 500ms), show combined
+                if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame),
+                   topTimeDiff < self.maxFrameAge && bottomTimeDiff < self.maxFrameAge {
                     self.currentFrame = combinedImage
-                    print("🖼️ [DISPLAY] Combined image created and displayed")
+                    print("🖼️ [DISPLAY] Combined image created and displayed (top: \(topTimeDiff)s ago, bottom: \(bottomTimeDiff)s ago)")
                 } else {
-                    // Fallback to showing the most recent frame
-                    self.currentFrame = rotatedImage
-                    print("🖼️ [DISPLAY] Fallback to single frame display")
+                    // Show the most recent frame based on timing
+                    if topTimeDiff < bottomTimeDiff && self.lastTopFrame != nil {
+                        self.currentFrame = self.lastTopFrame
+                        print("🖼️ [DISPLAY] Showing top frame (most recent)")
+                    } else if self.lastBottomFrame != nil {
+                        self.currentFrame = self.lastBottomFrame
+                        print("🖼️ [DISPLAY] Showing bottom frame (most recent)")
+                    } else {
+                        self.currentFrame = rotatedImage
+                        print("🖼️ [DISPLAY] Fallback to current frame")
+                    }
                 }
                 
                 self.frameCounter += 1
@@ -893,9 +962,82 @@ class NTRClient: ObservableObject {
                 self?.frameCounter = 0
                 self?.topFrameCounter = 0
                 self?.bottomFrameCounter = 0
+                
+                // Clean up old frame buffers to prevent memory issues
+                self?.cleanupOldFrameBuffers()
             }
         }
     }
+    
+    private func cleanupOldFrameBuffers() {
+        let currentTime = Date()
+        let maxAge: TimeInterval = 5.0 // 5 seconds
+        
+        // Clean up top frame buffer
+        let oldTopFrames = topFrameBuffer.keys.filter { frameId in
+            // Simple heuristic: if we haven't received a packet for this frame in 5 seconds, remove it
+            return true // For now, just clean all old frames
+        }
+        for frameId in oldTopFrames {
+            topFrameBuffer.removeValue(forKey: frameId)
+        }
+        
+        // Clean up bottom frame buffer
+        let oldBottomFrames = bottomFrameBuffer.keys.filter { frameId in
+            // Simple heuristic: if we haven't received a packet for this frame in 5 seconds, remove it
+            return true // For now, just clean all old frames
+        }
+        for frameId in oldBottomFrames {
+            bottomFrameBuffer.removeValue(forKey: frameId)
+        }
+        
+        if !oldTopFrames.isEmpty || !oldBottomFrames.isEmpty {
+            print("🧹 [CLEANUP] Cleaned up \(oldTopFrames.count) top frames and \(oldBottomFrames.count) bottom frames")
+        }
+    }
+    
+    private func cleanupOldFrames(currentTime: Date) {
+        let oldFrameIds = frameTimestamps.keys.filter { frameId in
+            guard let timestamp = frameTimestamps[frameId] else { return true }
+            return currentTime.timeIntervalSince(timestamp) > maxFrameAge
+        }
+        
+        for frameId in oldFrameIds {
+            frameBuffer.removeValue(forKey: frameId)
+            frameTimestamps.removeValue(forKey: frameId)
+        }
+        
+        if !oldFrameIds.isEmpty {
+            print("🧹 [FRAME_CLEANUP] Cleaned up \(oldFrameIds.count) old frames")
+        }
+    }
+    
+    private func addToFrameSequence(frameId: UInt8) {
+        frameSequence.append(frameId)
+        
+        // Keep only the last N frames
+        if frameSequence.count > maxFrameSequenceLength {
+            frameSequence.removeFirst()
+        }
+        
+        // Check for frame sequence issues
+        if frameSequence.count >= 3 {
+            let recentFrames = Array(frameSequence.suffix(3))
+            print("📊 [SEQUENCE] Recent frame sequence: \(recentFrames.map { String(format: "0x%02X", $0) })")
+            
+            // Check if frames are incrementing properly
+            let isSequential = recentFrames.enumerated().dropFirst().allSatisfy { index, frameId in
+                let expectedFrameId = recentFrames[index - 1] &+ 1
+                return frameId == expectedFrameId
+            }
+            
+            if !isSequential {
+                print("⚠️ [SEQUENCE] Frame sequence is not sequential - possible packet loss or reordering")
+            }
+        }
+    }
+    
+
     
     func disconnect() {
         print("🛑 [DISCONNECT] Disconnecting from 3DS...")
@@ -918,8 +1060,15 @@ class NTRClient: ObservableObject {
         hasDetectedStream = false  // Reset detection flag
         connectionStatus = "Disconnected"
         frameRate = 0
+        topFrameRate = 0
+        bottomFrameRate = 0
         topFrameBuffer.removeAll()
         bottomFrameBuffer.removeAll()
+        frameBuffer.removeAll()
+        frameTimestamps.removeAll()
+        lastTopFrame = nil
+        lastBottomFrame = nil
+        currentFrame = nil
         print("✅ [DISCONNECT] Disconnection complete")
     }
     
