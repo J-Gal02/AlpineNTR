@@ -73,6 +73,23 @@ class NTRClient: ObservableObject {
     @Published var topFrameRate: Int = 0
     @Published var bottomFrameRate: Int = 0
     
+    // Display mode enum
+    enum DisplayMode: Int, CaseIterable {
+        case topOnly = 0
+        case bottomOnly = 1
+        case sideBySide = 2
+        
+        var description: String {
+            switch self {
+            case .topOnly: return "Top Screen Only"
+            case .bottomOnly: return "Bottom Screen Only"
+            case .sideBySide: return "Side By Side"
+            }
+        }
+    }
+    
+    @Published var displayMode: DisplayMode = .sideBySide
+    
     // Track frames from each screen separately like cuteNTR-OSX
     private var lastTopFrame: PlatformImage?
     private var lastBottomFrame: PlatformImage?
@@ -811,7 +828,7 @@ class NTRClient: ObservableObject {
                 self.frameBuffer[frameId] = rotatedImage
                 self.frameTimestamps[frameId] = now
                 
-                // Create combined display showing both screens
+                // Create display based on selected mode
                 // Use buffered frames to prevent flickering
                 let topTimeDiff = now.timeIntervalSince(self.lastTopFrameTime)
                 let bottomTimeDiff = now.timeIntervalSince(self.lastBottomFrameTime)
@@ -819,22 +836,46 @@ class NTRClient: ObservableObject {
                 // Clean up old frames from buffer
                 self.cleanupOldFrames(currentTime: now)
                 
-                // If we have both frames and they're recent (within 500ms), show combined
-                if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame),
-                   topTimeDiff < self.maxFrameAge && bottomTimeDiff < self.maxFrameAge {
-                    self.currentFrame = combinedImage
-                    print("🖼️ [DISPLAY] Combined image created and displayed (top: \(topTimeDiff)s ago, bottom: \(bottomTimeDiff)s ago)")
-                } else {
-                    // Show the most recent frame based on timing
-                    if topTimeDiff < bottomTimeDiff && self.lastTopFrame != nil {
-                        self.currentFrame = self.lastTopFrame
-                        print("🖼️ [DISPLAY] Showing top frame (most recent)")
-                    } else if self.lastBottomFrame != nil {
-                        self.currentFrame = self.lastBottomFrame
-                        print("🖼️ [DISPLAY] Showing bottom frame (most recent)")
+                // Display based on selected mode
+                switch self.displayMode {
+                case .topOnly:
+                    if let topFrame = self.lastTopFrame, topTimeDiff < self.maxFrameAge {
+                        self.currentFrame = topFrame
+                        print("🖼️ [DISPLAY] Top screen only mode - showing top frame")
                     } else {
+                        // Fallback to current frame if no recent top frame
                         self.currentFrame = rotatedImage
-                        print("🖼️ [DISPLAY] Fallback to current frame")
+                        print("🖼️ [DISPLAY] Top screen only mode - fallback to current frame")
+                    }
+                    
+                case .bottomOnly:
+                    if let bottomFrame = self.lastBottomFrame, bottomTimeDiff < self.maxFrameAge {
+                        self.currentFrame = bottomFrame
+                        print("🖼️ [DISPLAY] Bottom screen only mode - showing bottom frame")
+                    } else {
+                        // Fallback to current frame if no recent bottom frame
+                        self.currentFrame = rotatedImage
+                        print("🖼️ [DISPLAY] Bottom screen only mode - fallback to current frame")
+                    }
+                    
+                case .sideBySide:
+                    // If we have both frames and they're recent (within 500ms), show combined
+                    if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame),
+                       topTimeDiff < self.maxFrameAge && bottomTimeDiff < self.maxFrameAge {
+                        self.currentFrame = combinedImage
+                        print("🖼️ [DISPLAY] Side by side mode - combined image displayed (top: \(topTimeDiff)s ago, bottom: \(bottomTimeDiff)s ago)")
+                    } else {
+                        // Show the most recent frame based on timing (top screen priority)
+                        if topTimeDiff < bottomTimeDiff && self.lastTopFrame != nil {
+                            self.currentFrame = self.lastTopFrame
+                            print("🖼️ [DISPLAY] Side by side mode - showing top frame (most recent)")
+                        } else if self.lastBottomFrame != nil {
+                            self.currentFrame = self.lastBottomFrame
+                            print("🖼️ [DISPLAY] Side by side mode - showing bottom frame (most recent)")
+                        } else {
+                            self.currentFrame = rotatedImage
+                            print("🖼️ [DISPLAY] Side by side mode - fallback to current frame")
+                        }
                     }
                 }
                 

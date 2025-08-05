@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import SwiftData
 
 struct ContentView: View {
     @StateObject private var ntrClient = NTRClient()
@@ -35,6 +34,18 @@ struct StreamingView: View {
     @State private var dragLocation: CGPoint = .zero
     @State private var isDragging = false
     
+    // Helper function to get appropriate aspect ratio for display mode
+    private func getAspectRatio(for displayMode: NTRClient.DisplayMode) -> CGFloat {
+        switch displayMode {
+        case .topOnly:
+            return 400/240 // 3DS top screen ratio (5:3)
+        case .bottomOnly:
+            return 320/240 // 3DS bottom screen ratio (4:3)
+        case .sideBySide:
+            return 720/240 // Combined width (400+320) / height (240)
+        }
+    }
+    
     var body: some View {
         GeometryReader { geometry in
             ZStack {
@@ -43,13 +54,13 @@ struct StreamingView: View {
                     #if os(iOS) || os(tvOS)
                     Image(uiImage: frame)
                         .resizable()
-                        .aspectRatio(400/240, contentMode: .fit) // 3DS top screen ratio
+                        .aspectRatio(getAspectRatio(for: ntrClient.displayMode), contentMode: .fit)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black)
                     #elseif os(macOS)
                     Image(nsImage: frame)
                         .resizable()
-                        .aspectRatio(400/240, contentMode: .fit) // 3DS top screen ratio
+                        .aspectRatio(getAspectRatio(for: ntrClient.displayMode), contentMode: .fit)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black)
                     #endif
@@ -57,7 +68,7 @@ struct StreamingView: View {
                     // Placeholder when no frame
                     Rectangle()
                         .fill(Color.gray.opacity(0.3))
-                        .aspectRatio(400/240, contentMode: .fit)
+                        .aspectRatio(getAspectRatio(for: ntrClient.displayMode), contentMode: .fit)
                         .overlay(
                             Text("Waiting for video stream...")
                                 .foregroundColor(.white)
@@ -88,13 +99,35 @@ struct StreamingView: View {
                 // Status overlay (top)
                 VStack {
                     HStack {
-                        Text("\(ntrClient.frameRate) FPS")
-                            .font(.caption)
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Color.black.opacity(0.7))
-                            .cornerRadius(8)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(ntrClient.frameRate) FPS")
+                                .font(.caption)
+                                .foregroundColor(.white)
+                            
+                            if ntrClient.displayMode == .sideBySide {
+                                Text("Top: \(ntrClient.topFrameRate) | Bottom: \(ntrClient.bottomFrameRate)")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            } else {
+                                Text(ntrClient.displayMode == .topOnly ? "Top Screen" : "Bottom Screen")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.black.opacity(0.7))
+                        .cornerRadius(8)
+                        
+                        // Display Mode Selector
+                        Picker("Display Mode", selection: $ntrClient.displayMode) {
+                            ForEach(NTRClient.DisplayMode.allCases, id: \.self) { mode in
+                                Text(mode.description).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        .frame(width: 200)
+                        .scaleEffect(0.8)
                         
                         Spacer()
                         
@@ -241,6 +274,21 @@ struct ConnectionView: View {
                         Picker("Priority Screen", selection: $ntrClient.priorityMode) {
                             Text("Top Screen").tag(1)
                             Text("Bottom Screen").tag(0)
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        .disabled(ntrClient.isStreaming)
+                    }
+                    
+                    // Display Mode Settings
+                    VStack(alignment: .leading) {
+                        Text("Display Mode")
+                            .foregroundColor(.white)
+                            .font(.caption)
+                        
+                        Picker("Display Mode", selection: $ntrClient.displayMode) {
+                            ForEach(NTRClient.DisplayMode.allCases, id: \.self) { mode in
+                                Text(mode.description).tag(mode)
+                            }
                         }
                         .pickerStyle(SegmentedPickerStyle())
                         .disabled(ntrClient.isStreaming)
