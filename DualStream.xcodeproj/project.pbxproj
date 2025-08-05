@@ -85,7 +85,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 7FBCDC3F2E41CE06007D8895 /* Build configuration list for PBXProject "AlpineNTR" */;
+			buildConfigurationList = 7FBCDC3F2E41CE06007D8895 /* Build configuration list for PBXProject "DualStream" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -334,7 +334,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		7FBCDC3F2E41CE06007D8895 /* Build configuration list for PBXProject "AlpineNTR" */ = {
+		7FBCDC3F2E41CE06007D8895 /* Build configuration list for PBXProject "DualStream" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				7FBCDC502E41CE08007D8895 /* Debug */,
