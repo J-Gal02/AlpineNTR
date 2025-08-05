@@ -56,7 +56,8 @@ struct StreamingView: View {
                         )
                 }
                 
-                // Touch overlay for input
+                // Touch overlay for input - tvOS uses focus-based navigation instead of touch
+                #if os(iOS)
                 Color.clear
                     .contentShape(Rectangle())
                     .gesture(
@@ -74,6 +75,7 @@ struct StreamingView: View {
                                 isDragging = false
                             }
                     )
+                #endif
                 
                 // Status overlay (top)
                 VStack {
@@ -105,7 +107,9 @@ struct StreamingView: View {
             }
         }
         .navigationBarHidden(true)
+        #if os(iOS)
         .statusBarHidden()
+        #endif
     }
 }
 
@@ -165,9 +169,18 @@ struct ConnectionView: View {
                             .foregroundColor(.white)
                             .font(.caption)
                         
+                        #if os(iOS)
                         TextField("192.168.1.100", text: $ntrClient.ipAddress)
                             .textFieldStyle(RoundedBorderTextFieldStyle())
                             .disabled(ntrClient.isConnected)
+                        #else
+                        TextField("192.168.1.100", text: $ntrClient.ipAddress)
+                            .textFieldStyle(PlainTextFieldStyle())
+                            .padding()
+                            .background(Color.gray.opacity(0.3))
+                            .cornerRadius(8)
+                            .disabled(ntrClient.isConnected)
+                        #endif
                     }
                     
                     // Quality Slider
@@ -176,8 +189,37 @@ struct ConnectionView: View {
                             .foregroundColor(.white)
                             .font(.caption)
                         
+                        #if os(iOS)
                         Slider(value: $ntrClient.quality, in: 10...100, step: 1)
                             .disabled(ntrClient.isStreaming)
+                        #else
+                        // tvOS doesn't have Slider, so we'll use buttons for quality adjustment
+                        HStack {
+                            Button("-") {
+                                if ntrClient.quality > 10 {
+                                    ntrClient.quality -= 10
+                                }
+                            }
+                            .disabled(ntrClient.isStreaming || ntrClient.quality <= 10)
+                            .frame(width: 50, height: 40)
+                            .background(Color.blue)
+                            .cornerRadius(8)
+                            
+                            Text("\(Int(ntrClient.quality))%")
+                                .foregroundColor(.white)
+                                .frame(width: 80)
+                            
+                            Button("+") {
+                                if ntrClient.quality < 100 {
+                                    ntrClient.quality += 10
+                                }
+                            }
+                            .disabled(ntrClient.isStreaming || ntrClient.quality >= 100)
+                            .frame(width: 50, height: 40)
+                            .background(Color.blue)
+                            .cornerRadius(8)
+                        }
+                        #endif
                     }
                     
                     // Priority Settings

@@ -1,8 +1,21 @@
 import SwiftUI
 import Network
 import Combine
-import UIKit
 import Darwin
+
+#if os(iOS) || os(tvOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+// MARK: - Cross-Platform Image Type
+
+#if os(iOS) || os(tvOS)
+typealias PlatformImage = UIImage
+#elseif os(macOS)
+typealias PlatformImage = NSImage
+#endif
 
 // MARK: - NTR Protocol Models
 
@@ -56,13 +69,13 @@ class NTRClient: ObservableObject {
     @Published var isStreaming: Bool = false
     @Published var frameRate: Int = 0
     @Published var errorMessage: String = ""
-    @Published var currentFrame: UIImage?
+    @Published var currentFrame: PlatformImage?
     @Published var topFrameRate: Int = 0
     @Published var bottomFrameRate: Int = 0
     
     // Track frames from each screen separately like cuteNTR-OSX
-    private var lastTopFrame: UIImage?
-    private var lastBottomFrame: UIImage?
+    private var lastTopFrame: PlatformImage?
+    private var lastBottomFrame: PlatformImage?
     private var topFrameCounter: Int = 0
     private var bottomFrameCounter: Int = 0
     
@@ -71,7 +84,7 @@ class NTRClient: ObservableObject {
     private var lastBottomFrameTime: Date = Date()
     
     // Frame buffering to prevent flickering
-    private var frameBuffer: [UInt8: UIImage] = [:]
+    private var frameBuffer: [UInt8: PlatformImage] = [:]
     private var frameTimestamps: [UInt8: Date] = [:]
     private let maxFrameAge: TimeInterval = 0.5 // 500ms
     
@@ -775,7 +788,7 @@ class NTRClient: ObservableObject {
             return
         }
         
-        if let image = UIImage(data: completeJpegData) {
+        if let image = PlatformImage(data: completeJpegData) {
             DispatchQueue.main.async {
                 // Fix rotation - 3DS screens are typically rotated 90 degrees clockwise
                 let rotatedImage = self.fixImageRotation(image)
@@ -839,14 +852,20 @@ class NTRClient: ObservableObject {
         }
     }
     
-    private func fixImageRotation(_ image: UIImage) -> UIImage {
+    private func fixImageRotation(_ image: PlatformImage) -> PlatformImage {
         // Based on cuteNTR-OSX implementation, 3DS screens need 90-degree counter-clockwise rotation
+        #if os(iOS) || os(tvOS)
         // QTransform xform(0, -1, 1, 0, 0, 0) = 90° counter-clockwise
         let rotatedImage = UIImage(cgImage: image.cgImage!, scale: image.scale, orientation: .left)
         return rotatedImage
+        #elseif os(macOS)
+        // For macOS, we need to handle NSImage rotation differently
+        // For now, return the original image as NSImage rotation is more complex
+        return image
+        #endif
     }
     
-    private func createCombinedImage(topFrame: UIImage?, bottomFrame: UIImage?) -> UIImage? {
+    private func createCombinedImage(topFrame: PlatformImage?, bottomFrame: PlatformImage?) -> PlatformImage? {
         // Create a combined image showing both screens side by side
         let topWidth: CGFloat = topFrame?.size.width ?? 400
         let topHeight: CGFloat = topFrame?.size.height ?? 240
@@ -862,7 +881,11 @@ class NTRClient: ObservableObject {
         guard let context = UIGraphicsGetCurrentContext() else { return nil }
         
         // Draw background
+        #if os(iOS) || os(tvOS)
         context.setFillColor(UIColor.black.cgColor)
+        #elseif os(macOS)
+        context.setFillColor(NSColor.black.cgColor)
+        #endif
         context.fill(CGRect(x: 0, y: 0, width: combinedWidth, height: combinedHeight))
         
         // Draw top screen on the left
@@ -871,27 +894,47 @@ class NTRClient: ObservableObject {
             
             // Add frame counter overlay
             let text = "TOP: \(topFrameRate) FPS"
+            #if os(iOS) || os(tvOS)
             let attributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: UIColor.white,
                 .font: UIFont.systemFont(ofSize: 12),
                 .strokeColor: UIColor.black,
                 .strokeWidth: -2.0
             ]
+            #elseif os(macOS)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 12),
+                .strokeColor: NSColor.black,
+                .strokeWidth: -2.0
+            ]
+            #endif
             let textSize = text.size(withAttributes: attributes)
             let textRect = CGRect(x: 5, y: 5, width: textSize.width, height: textSize.height)
             text.draw(in: textRect, withAttributes: attributes)
         } else {
             // Draw placeholder for top screen
             let placeholderRect = CGRect(x: 0, y: 0, width: topWidth, height: topHeight)
+            #if os(iOS) || os(tvOS)
             context.setFillColor(UIColor.gray.cgColor)
+            #elseif os(macOS)
+            context.setFillColor(NSColor.gray.cgColor)
+            #endif
             context.fill(placeholderRect)
             
             // Add text label
             let text = "TOP SCREEN (NO DATA)"
+            #if os(iOS) || os(tvOS)
             let attributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: UIColor.white,
                 .font: UIFont.systemFont(ofSize: 16)
             ]
+            #elseif os(macOS)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 16)
+            ]
+            #endif
             let textSize = text.size(withAttributes: attributes)
             let textRect = CGRect(x: (topWidth - textSize.width) / 2, 
                                 y: (topHeight - textSize.height) / 2, 
@@ -906,27 +949,47 @@ class NTRClient: ObservableObject {
             
             // Add frame counter overlay
             let text = "BOTTOM: \(bottomFrameRate) FPS"
+            #if os(iOS) || os(tvOS)
             let attributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: UIColor.white,
                 .font: UIFont.systemFont(ofSize: 12),
                 .strokeColor: UIColor.black,
                 .strokeWidth: -2.0
             ]
+            #elseif os(macOS)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 12),
+                .strokeColor: NSColor.black,
+                .strokeWidth: -2.0
+            ]
+            #endif
             let textSize = text.size(withAttributes: attributes)
             let textRect = CGRect(x: topWidth + 5, y: 5, width: textSize.width, height: textSize.height)
             text.draw(in: textRect, withAttributes: attributes)
         } else {
             // Draw placeholder for bottom screen
             let placeholderRect = CGRect(x: topWidth, y: 0, width: bottomWidth, height: bottomHeight)
+            #if os(iOS) || os(tvOS)
             context.setFillColor(UIColor.gray.cgColor)
+            #elseif os(macOS)
+            context.setFillColor(NSColor.gray.cgColor)
+            #endif
             context.fill(placeholderRect)
             
             // Add text label
             let text = "BOTTOM SCREEN (NO DATA)"
+            #if os(iOS) || os(tvOS)
             let attributes: [NSAttributedString.Key: Any] = [
                 .foregroundColor: UIColor.white,
                 .font: UIFont.systemFont(ofSize: 16)
             ]
+            #elseif os(macOS)
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: NSColor.white,
+                .font: NSFont.systemFont(ofSize: 16)
+            ]
+            #endif
             let textSize = text.size(withAttributes: attributes)
             let textRect = CGRect(x: topWidth + (bottomWidth - textSize.width) / 2, 
                                 y: (bottomHeight - textSize.height) / 2, 
