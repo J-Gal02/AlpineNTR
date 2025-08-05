@@ -37,10 +37,14 @@ class NTRClient: ObservableObject {
     @Published var frameRate: Int = 0
     @Published var errorMessage: String = ""
     @Published var currentFrame: UIImage?
+    @Published var topFrameRate: Int = 0
+    @Published var bottomFrameRate: Int = 0
     
-    // Track last frame from each screen for debugging
+    // Track frames from each screen separately like cuteNTR-OSX
     private var lastTopFrame: UIImage?
     private var lastBottomFrame: UIImage?
+    private var topFrameCounter: Int = 0
+    private var bottomFrameCounter: Int = 0
     
     // Connection settings
     @Published var ipAddress: String = "192.168.5.134"
@@ -50,9 +54,9 @@ class NTRClient: ObservableObject {
     @Published var qosValue: Double = 20
     @Published var displayScreen: Int = 1  // 1 = top screen, 2 = bottom screen (based on actual 3DS values)
     
-    // Show both screens simultaneously for debugging
+    // Track both screens separately like cuteNTR-OSX
     private var effectiveDisplayScreen: Int {
-        // Temporarily show all screens (0 = show all, 1 = top only, 2 = bottom only)
+        // Always show all screens - we'll handle them separately
         return 0  // Show all screens
     }
     
@@ -61,13 +65,17 @@ class NTRClient: ObservableObject {
     private var videoSocket: Int32 = -1
     private let videoQueue = DispatchQueue(label: "ntr.video", qos: .userInteractive)
     
-    // Frame processing
-    private var frameBuffer: [UInt8: [UInt8: Data]] = [:]
+
+    
+    // Frame processing - separate buffers for each screen like cuteNTR-OSX
+    private var topFrameBuffer: [UInt8: [UInt8: Data]] = [:]
+    private var bottomFrameBuffer: [UInt8: [UInt8: Data]] = [:]
     private var frameCounter = 0
     private var fpsTimer: Timer?
     private var videoTimeoutTimer: Timer?
     private var lastPacketTime: Date = Date()
     private var isVideoReceiving = false
+    private var hasDetectedStream = false  // Prevent handshake when stream is detected
     
     init() {
         setupFPSTimer()
@@ -80,6 +88,7 @@ class NTRClient: ObservableObject {
     // MARK: - Connection Management
     
     func connect() {
+        print("🔄 [BUTTON] Connect button pressed - IP: \(ipAddress)")
         connectionStatus = "Connecting..."
         errorMessage = ""
         
@@ -89,6 +98,7 @@ class NTRClient: ObservableObject {
             port: NWEndpoint.Port(8000)
         )
         
+        print("🔗 [CONNECTION] Creating TCP connection to \(ipAddress):8000")
         commandConnection = NWConnection(to: commandEndpoint, using: .tcp)
         
         commandConnection?.stateUpdateHandler = { [weak self] state in
@@ -97,81 +107,116 @@ class NTRClient: ObservableObject {
             }
         }
         
+        print("🚀 [CONNECTION] Starting TCP connection...")
         commandConnection?.start(queue: DispatchQueue.global())
+    }
+    
+    // Reconnect function that checks for existing streams
+    func reconnect() {
+        print("🔄 [RECONNECT] Reconnect button pressed")
+        connectionStatus = "Checking for existing stream..."
+        
+        // If we're already receiving video, jump straight to streaming
+        if isVideoReceiving && videoSocket != -1 {
+            print("✅ [RECONNECT] Already receiving video, jumping to streaming...")
+            DispatchQueue.main.async {
+                self.connectionStatus = "Streaming (already receiving)"
+                self.isStreaming = true
+                self.hasDetectedStream = true
+                self.startVideoTimeoutTimer()
+            }
+            return
+        }
+        
+        // Check for existing stream first
+        checkForExistingStream()
     }
     
     private func handleCommandConnectionState(_ state: NWConnection.State) {
         switch state {
         case .ready:
+            print("✅ [CONNECTION] TCP connection established successfully")
+            
             connectionStatus = "Connected"
             isConnected = true
+            
             setupVideoConnection()
             
-            // Follow cuteNTR-OSX pattern: send Hello command first, then PidList
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                self.sendHelloCommand()
-            }
-            
+            // Follow cuteNTR-OSX pattern: only send PidList (no Hello)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 self.sendPidListCommand()
             }
             
-
-            
         case .failed(let error):
+            print("❌ [CONNECTION] TCP connection failed: \(error.localizedDescription)")
+            
             connectionStatus = "Connection Failed"
             errorMessage = "Failed to connect: \(error.localizedDescription)"
             
         case .cancelled:
+            print("🛑 [CONNECTION] TCP connection cancelled")
+            
             connectionStatus = "Disconnected"
             isConnected = false
             isStreaming = false
             
         default:
+            print("ℹ️ [CONNECTION] TCP connection state: \(state)")
             break
         }
     }
     
     private func setupVideoConnection() {
-        // Create UDP socket for video reception
-        videoSocket = socket(AF_INET, SOCK_DGRAM, 0)
+        print("🎥 [VIDEO] Setting up UDP video connection on port 8001")
+        
+        // Only create socket if it doesn't exist
         if videoSocket == -1 {
-            DispatchQueue.main.async {
-                self.errorMessage = "Failed to create video socket: \(errno)"
+            // Create UDP socket for video reception
+            videoSocket = socket(AF_INET, SOCK_DGRAM, 0)
+            if videoSocket == -1 {
+                let errorCode = errno
+                print("❌ [VIDEO] Failed to create video socket: \(errorCode)")
+                DispatchQueue.main.async {
+                    self.errorMessage = "Failed to create video socket: \(errorCode)"
+                }
+                return
             }
-            return
-        }
-        
-        // Set socket options
-        var reuseAddr: Int32 = 1
-        setsockopt(videoSocket, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
-        
-        // Bind to port 8001
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(8001).bigEndian
-        addr.sin_addr.s_addr = INADDR_ANY
-        
-        let bindResult = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
-                bind(videoSocket, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            
+            // Set socket options
+            var reuseAddr: Int32 = 1
+            setsockopt(videoSocket, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
+            
+            // Bind to port 8001
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(8001).bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY
+            
+            let bindResult = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                    bind(videoSocket, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
-        }
-        
-        if bindResult == -1 {
-            let errorCode = errno
-            DispatchQueue.main.async {
-                self.errorMessage = "Failed to bind video socket: \(errorCode) - \(String(cString: strerror(errorCode)))"
+            
+            if bindResult == -1 {
+                let errorCode = errno
+                print("❌ [VIDEO] Failed to bind video socket: \(errorCode) - \(String(cString: strerror(errorCode)))")
+                DispatchQueue.main.async {
+                    self.errorMessage = "Failed to bind video socket: \(errorCode) - \(String(cString: strerror(errorCode)))"
+                }
+                close(videoSocket)
+                videoSocket = -1
+                return
             }
-            print("Video socket bind failed with error: \(errorCode)")
-            close(videoSocket)
-            videoSocket = -1
-            return
+            
+            print("✅ [VIDEO] Video socket bound to port 8001 successfully")
+            startVideoReceiver()
+        } else {
+            print("✅ [VIDEO] Video socket already exists, skipping setup")
         }
-        
-        print("Video socket bound to port 8001")
-        startVideoReceiver()
     }
+    
+
     
     private func startVideoReceiver() {
         isVideoReceiving = true
@@ -180,11 +225,13 @@ class NTRClient: ObservableObject {
             guard let self = self else { return }
             
             var buffer = [UInt8](repeating: 0, count: 2048)
+            var packetCount = 0
             
             while self.isVideoReceiving {
                 let bytesRead = recv(self.videoSocket, &buffer, buffer.count, 0)
                 
                 if bytesRead > 0 {
+                    packetCount += 1
                     let data = Data(buffer.prefix(bytesRead))
                     DispatchQueue.main.async {
                         self.processVideoPacket(data)
@@ -195,14 +242,22 @@ class NTRClient: ObservableObject {
                         break
                     }
                 }
+                
+                // Log packet count every 10 packets
+                if packetCount % 10 == 0 && packetCount > 0 {
+                    print("📦 [VIDEO] Received \(packetCount) packets so far")
+                }
             }
         }
     }
     
     private func sendHelloCommand() {
-        guard let connection = commandConnection else { return }
+        guard let connection = commandConnection else { 
+            print("❌ [COMMAND] No connection available for Hello command")
+            return 
+        }
         
-        print("Sending Hello command (command 3)")
+        print("👋 [COMMAND] Sending Hello command (command 3)")
         
         // Build Hello packet (command 3)
         var packet = Data()
@@ -232,19 +287,23 @@ class NTRClient: ObservableObject {
         packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
         
         // Send packet
+        print("📤 [COMMAND] Sending Hello packet...")
         connection.send(content: packet, completion: .contentProcessed { [weak self] error in
             if let error = error {
-                print("Hello command failed: \(error)")
+                print("❌ [COMMAND] Hello command failed: \(error)")
             } else {
-                print("Hello command sent successfully")
+                print("✅ [COMMAND] Hello command sent successfully")
             }
         })
     }
     
     private func sendPidListCommand() {
-        guard let connection = commandConnection else { return }
+        guard let connection = commandConnection else { 
+            print("❌ [COMMAND] No connection available for PidList command")
+            return 
+        }
         
-        print("Sending PidList command (following cuteNTR-OSX pattern)")
+        print("📋 [COMMAND] Sending PidList command (following cuteNTR-OSX pattern)")
         
         // Build PidList packet (command 5)
         var packet = Data()
@@ -274,22 +333,17 @@ class NTRClient: ObservableObject {
         packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
         
         // Send packet
+        print("📤 [COMMAND] Sending PidList packet...")
         connection.send(content: packet, completion: .contentProcessed { [weak self] error in
             if let error = error {
-                print("PidList command failed: \(error)")
+                print("❌ [COMMAND] PidList command failed: \(error)")
             } else {
-                print("PidList command sent successfully")
+                print("✅ [COMMAND] PidList command sent successfully")
             }
         })
     }
     
-    func initializeRemoteplay() {
-        guard let connection = commandConnection else { return }
-        
-        connectionStatus = "Initializing streaming..."
-        
-        // Build NTR initialization packet based on cuteNTR-OSX implementation
-        // Packet structure: 21 uint32_t values (84 bytes total)
+    private func buildRemotePlayPacket() -> Data {
         var packet = Data()
         
         // Magic number (0x12345678) - 4 bytes
@@ -315,15 +369,12 @@ class NTRClient: ObservableObject {
         let jpegQuality: UInt32 = UInt32(quality)
         packet.append(contentsOf: withUnsafeBytes(of: jpegQuality.littleEndian) { Array($0) })
         
-        // QoS value (shifted by 17) - 4 bytes
-        let qosValueShifted: UInt32 = UInt32(qosValue) << 17
-        packet.append(contentsOf: withUnsafeBytes(of: qosValueShifted.littleEndian) { Array($0) })
+        // QoS value (doubled, as in Snickerstream) - 4 bytes
+        let qosValueDoubled: UInt32 = UInt32(qosValue * 2)
+        packet.append(contentsOf: withUnsafeBytes(of: qosValueDoubled.littleEndian) { Array($0) })
         
-        // Zero padding - 4 bytes
+        // 13 more uint32_t zeros (52 bytes)
         let zero: UInt32 = 0
-        packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
-        
-        // Remaining 13 uint32_t values (52 bytes) - all zeros
         for _ in 0..<13 {
             packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
         }
@@ -331,24 +382,238 @@ class NTRClient: ObservableObject {
         // Data length (0) - 4 bytes
         packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
         
-        print("Sending initialization packet - Size: \(packet.count), Quality: \(quality), Priority: \(priorityMode), Command: 901")
+        return packet
+    }
+    
+    func initializeRemoteplay() {
+        print("🎬 [BUTTON] Start Streaming button pressed - Priority: \(priorityMode), Quality: \(quality)")
         
-        // Send packet
-        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
-            DispatchQueue.main.async {
-                if let error = error {
-                    self?.errorMessage = "Failed to initialize: \(error.localizedDescription)"
-                    print("Initialization failed: \(error)")
-                } else {
+        // Smart detection: check if video is already streaming
+        checkForExistingStream()
+    }
+    
+    private func performRemotePlayInitialization() {
+        // Check if we've already detected a stream
+        if hasDetectedStream {
+            print("⚠️ [REMOTEPLAY] Stream already detected, skipping handshake...")
+            return
+        }
+        
+        print("🎬 [REMOTEPLAY] Starting remote play initialization...")
+        connectionStatus = "Initializing remote play..."
+        
+        // Step 1: Connect and send remote play packet
+        let remotePlayPacket = buildRemotePlayPacket()
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ipAddress), port: NWEndpoint.Port(8000))
+        let connection = NWConnection(to: endpoint, using: .tcp)
+        
+        print("🔗 [REMOTEPLAY] Connecting to send remote play packet...")
+        connection.start(queue: .global())
+        
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                print("✅ [REMOTEPLAY] TCP connection ready, sending remote play packet...")
+                connection.send(content: remotePlayPacket, completion: .contentProcessed { error in
+                    if let error = error {
+                        print("❌ [REMOTEPLAY] Failed to send remote play packet: \(error)")
+                        DispatchQueue.main.async { self?.connectionStatus = "Failed to send remote play packet" }
+                        connection.cancel()
+                        return
+                    }
+                    print("✅ [REMOTEPLAY] Remote play packet sent, disconnecting...")
+                    connection.cancel()
+                    // Step 2: Wait 3 seconds, then reconnect
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                        self?.remotePlayReconnect()
+                    }
+                })
+            case .failed(let error):
+                print("❌ [REMOTEPLAY] TCP connection failed: \(error)")
+                DispatchQueue.main.async { self?.connectionStatus = "Remote play connection failed" }
+            default: break
+            }
+        }
+    }
+    
+    private func remotePlayReconnect() {
+        print("🔄 [REMOTEPLAY] Reconnecting for NTR handshake...")
+        connectionStatus = "Reconnecting for NTR handshake..."
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ipAddress), port: NWEndpoint.Port(8000))
+        let connection = NWConnection(to: endpoint, using: .tcp)
+        connection.start(queue: .global())
+        
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                print("✅ [REMOTEPLAY] Reconnected, disconnecting immediately (per NTR protocol)...")
+                connection.cancel()
+                // Step 3: Start streaming after a short delay
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    print("🎬 [STREAMING] Starting video streaming...")
                     self?.connectionStatus = "Streaming"
                     self?.isStreaming = true
-                    print("Initialization packet sent successfully")
-                    
-                    // Start timeout timer to detect if no video packets are received
                     self?.startVideoTimeoutTimer()
                 }
+            case .failed(let error):
+                print("❌ [REMOTEPLAY] Reconnect failed: \(error)")
+                DispatchQueue.main.async { self?.connectionStatus = "Remote play reconnect failed" }
+            default: break
             }
-        })
+        }
+    }
+    
+    // Smart detection: if we're already receiving video, jump straight to streaming
+    private func checkForExistingStream() {
+        print("🔍 [SMART] Checking for existing video stream...")
+        DispatchQueue.main.async {
+            self.connectionStatus = "Checking for existing stream..."
+        }
+        
+        // Check if we already have a video socket - if so, use it for checking
+        if videoSocket != -1 {
+            print("⚠️ [SMART] Video socket exists, checking if it's receiving data...")
+            
+            // Use the existing video socket to check for packets
+            var buffer = [UInt8](repeating: 0, count: 2048)
+            let startTime = Date()
+            var packetReceived = false
+            
+            // Set non-blocking mode on existing socket
+            var flags = fcntl(videoSocket, F_GETFL, 0)
+            fcntl(videoSocket, F_SETFL, flags | O_NONBLOCK)
+            
+            DispatchQueue.global(qos: .userInteractive).async {
+                while Date().timeIntervalSince(startTime) < 2.0 && !packetReceived {
+                    let bytesRead = recv(self.videoSocket, &buffer, buffer.count, 0)
+                    if bytesRead > 0 {
+                        print("✅ [SMART] Detected existing video stream on existing socket! Jumping to streaming...")
+                        packetReceived = true
+                        DispatchQueue.main.async {
+                            self.connectionStatus = "Streaming (detected existing)"
+                            self.isStreaming = true
+                            self.hasDetectedStream = true
+                            self.startVideoTimeoutTimer()
+                            // Make sure video receiver is running
+                            if !self.isVideoReceiving {
+                                self.startVideoReceiver()
+                            }
+                        }
+                        break
+                    } else if bytesRead == -1 {
+                        // Handle socket errors
+                        if errno != EAGAIN && errno != EWOULDBLOCK {
+                            print("❌ [SMART] Socket error during check: \(errno)")
+                            break
+                        }
+                    }
+                    usleep(10000) // 10ms delay
+                }
+                
+                if !packetReceived {
+                    print("❌ [SMART] No existing stream detected on existing socket, proceeding with remote play initialization...")
+                    DispatchQueue.main.async {
+                        self.connectionStatus = "No existing stream, initializing..."
+                        self.performRemotePlayInitialization()
+                    }
+                }
+            }
+            return
+        }
+        
+        // If no existing socket, create a new one for checking
+        let checkSocket = socket(AF_INET, SOCK_DGRAM, 0)
+        if checkSocket == -1 {
+            print("❌ [SMART] Failed to create check socket")
+            DispatchQueue.main.async {
+                self.connectionStatus = "Failed to create check socket"
+            }
+            return
+        }
+        
+        // Set socket options
+        var reuseAddr: Int32 = 1
+        setsockopt(checkSocket, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
+        
+        // Bind to port 8001
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(8001).bigEndian
+        addr.sin_addr.s_addr = INADDR_ANY
+        
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPtr in
+                bind(checkSocket, sockaddrPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        
+        if bindResult == -1 {
+            let errorCode = errno
+            print("❌ [SMART] Failed to bind check socket: \(errorCode)")
+            close(checkSocket)
+            DispatchQueue.main.async {
+                self.connectionStatus = "Failed to bind check socket: \(errorCode)"
+            }
+            return
+        }
+        
+        // Set non-blocking mode
+        var flags = fcntl(checkSocket, F_GETFL, 0)
+        fcntl(checkSocket, F_SETFL, flags | O_NONBLOCK)
+        
+        // Check for packets for 2 seconds
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        let startTime = Date()
+        var packetReceived = false
+        
+        DispatchQueue.global(qos: .userInteractive).async {
+            while Date().timeIntervalSince(startTime) < 2.0 && !packetReceived {
+                let bytesRead = recv(checkSocket, &buffer, buffer.count, 0)
+                if bytesRead > 0 {
+                    print("✅ [SMART] Detected existing video stream! Jumping to streaming...")
+                    packetReceived = true
+                    DispatchQueue.main.async {
+                        self.connectionStatus = "Streaming (detected existing)"
+                        self.isStreaming = true
+                        self.hasDetectedStream = true  // Mark that we detected a stream
+                        self.startVideoTimeoutTimer()
+                        // Set up the main video receiver
+                        self.setupVideoConnection()
+                        // Make sure video receiver is running
+                        if !self.isVideoReceiving {
+                            self.startVideoReceiver()
+                        }
+                    }
+                    break
+                } else if bytesRead == -1 {
+                    // Handle socket errors
+                    if errno != EAGAIN && errno != EWOULDBLOCK {
+                        print("❌ [SMART] Socket error during check: \(errno)")
+                        break
+                    }
+                }
+                usleep(10000) // 10ms delay
+            }
+            
+            close(checkSocket)
+            
+            if !packetReceived {
+                print("❌ [SMART] No existing stream detected, proceeding with remote play initialization...")
+                DispatchQueue.main.async {
+                    self.connectionStatus = "No existing stream, initializing..."
+                    self.performRemotePlayInitialization()
+                }
+            }
+        }
+        
+        // Fallback: if check takes too long, proceed with normal initialization
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+            if self.connectionStatus == "Checking for existing stream..." {
+                print("⏰ [SMART] Check timeout, proceeding with normal initialization...")
+                self.connectionStatus = "Check timeout, initializing..."
+                self.performRemotePlayInitialization()
+            }
+        }
     }
     
     private func startVideoTimeoutTimer() {
@@ -359,6 +624,11 @@ class NTRClient: ObservableObject {
                 if timeSinceLastPacket > 3.0 {
                     self?.errorMessage = "No video packets received. Check 3DS connection and NTR CFW."
                     print("Video timeout - no packets received for \(timeSinceLastPacket) seconds")
+                    // If we're not receiving packets, we should try to restart the video receiver
+                    if self?.isStreaming == true && self?.isVideoReceiving == false {
+                        print("🔄 [TIMEOUT] No video packets, restarting video receiver...")
+                        self?.startVideoReceiver()
+                    }
                 }
             }
         }
@@ -366,7 +636,7 @@ class NTRClient: ObservableObject {
     
     private func processVideoPacket(_ data: Data) {
         guard data.count >= 4 else { 
-            print("Received packet too small: \(data.count) bytes")
+            print("❌ [VIDEO] Received packet too small: \(data.count) bytes")
             return 
         }
         
@@ -374,70 +644,89 @@ class NTRClient: ObservableObject {
         
         // Debug: Print raw header bytes
         let headerBytes = Array(data.prefix(4))
-        print("Raw header: \(headerBytes.map { String(format: "0x%02X", $0) }.joined(separator: " "))")
+        print("📦 [VIDEO] Raw header: \(headerBytes.map { String(format: "0x%02X", $0) }.joined(separator: " "))")
         
         let header = NTRPacketHeader(from: data)
         let jpegData = data.dropFirst(4)
         
-        print("Parsed - Frame: \(header.frameId), Packet: \(header.packetNumber), Screen: \(header.screen), Last: \(header.isLastPacket), Data size: \(jpegData.count)")
+        print("📊 [VIDEO] Parsed - Frame: \(header.frameId), Packet: \(header.packetNumber), Screen: \(header.screen), Last: \(header.isLastPacket), Data size: \(jpegData.count)")
         
-        // Store packet in frame buffer
-        if frameBuffer[header.frameId] == nil {
-            frameBuffer[header.frameId] = [:]
+        // Store packet in separate frame buffers for each screen like cuteNTR-OSX
+        if header.screen == 1 {
+            // Top screen
+            if topFrameBuffer[header.frameId] == nil {
+                topFrameBuffer[header.frameId] = [:]
+            }
+            topFrameBuffer[header.frameId]?[header.packetNumber] = jpegData
+            print("📱 [TOP] Stored packet \(header.packetNumber) for frame \(header.frameId)")
+        } else if header.screen == 2 {
+            // Bottom screen
+            if bottomFrameBuffer[header.frameId] == nil {
+                bottomFrameBuffer[header.frameId] = [:]
+            }
+            bottomFrameBuffer[header.frameId]?[header.packetNumber] = jpegData
+            print("📱 [BOTTOM] Stored packet \(header.packetNumber) for frame \(header.frameId)")
+        } else {
+            print("❓ [VIDEO] Unknown screen value: \(header.screen)")
         }
-        frameBuffer[header.frameId]?[header.packetNumber] = jpegData
         
         // Check if frame is complete (we have the last packet)
         if header.isLastPacket {
-            // Assemble frame immediately (reverted from delay)
+            print("🎯 [VIDEO] Last packet received for frame \(header.frameId) (screen \(header.screen))")
+            // Assemble frame immediately
             assembleAndDisplayFrame(frameId: header.frameId, screen: header.screen)
         }
     }
     
     private func assembleAndDisplayFrame(frameId: UInt8, screen: UInt8) {
-        guard let packets = frameBuffer[frameId] else { return }
-        
-        // Show all screens for debugging
-        if effectiveDisplayScreen == 0 {
-            // Show all screens
-            print("DEBUG: Processing frame \(frameId) from screen \(screen) (showing all screens, priority: \(priorityMode))")
+        // Get packets from the appropriate buffer based on screen
+        let packets: [UInt8: Data]?
+        if screen == 1 {
+            packets = topFrameBuffer[frameId]
+        } else if screen == 2 {
+            packets = bottomFrameBuffer[frameId]
         } else {
-            // Filter by specific screen
-            if screen != effectiveDisplayScreen {
-                print("DEBUG: Skipping frame \(frameId) from screen \(screen) (wanting screen \(effectiveDisplayScreen), priority: \(priorityMode))")
-                frameBuffer.removeValue(forKey: frameId)
-                return
-            }
-            print("DEBUG: Processing frame \(frameId) from screen \(screen) (effective display: \(effectiveDisplayScreen), priority: \(priorityMode))")
+            print("Unknown screen: \(screen)")
+            return
         }
+        
+        guard let packets = packets else { return }
+        
+        // Process all frames like cuteNTR-OSX - no filtering
+        print("🖼️ [FRAME] Processing frame \(frameId) from screen \(screen) (priority: \(priorityMode))")
         
         let sortedPackets = packets.sorted { $0.key < $1.key }
         var completeJpegData = Data()
         
-        print("Assembling frame \(frameId) with \(sortedPackets.count) packets from screen \(screen)")
-        print("Packet numbers: \(sortedPackets.map { $0.key })")
+        print("🔧 [FRAME] Assembling frame \(frameId) with \(sortedPackets.count) packets from screen \(screen)")
+        print("📋 [FRAME] Packet numbers: \(sortedPackets.map { $0.key })")
         
         for (packetNum, packetData) in sortedPackets {
             completeJpegData.append(packetData)
         }
         
-        frameBuffer.removeValue(forKey: frameId)
+        // Remove from appropriate buffer
+        if screen == 1 {
+            topFrameBuffer.removeValue(forKey: frameId)
+        } else if screen == 2 {
+            bottomFrameBuffer.removeValue(forKey: frameId)
+        }
         
-        print("Assembling frame \(frameId) with \(sortedPackets.count) packets, total size: \(completeJpegData.count)")
+        print("📏 [FRAME] Assembling frame \(frameId) with \(sortedPackets.count) packets, total size: \(completeJpegData.count)")
         
         // Check if we have enough data for a valid JPEG
         if completeJpegData.count < 100 {
-            print("Frame too small, likely incomplete: \(completeJpegData.count) bytes")
+            print("❌ [FRAME] Frame too small, likely incomplete: \(completeJpegData.count) bytes")
             return
         }
         
         // Check for JPEG header
         let jpegHeader = completeJpegData.prefix(2)
         if jpegHeader != Data([0xFF, 0xD8]) {
-            print("Invalid JPEG header: \(jpegHeader.map { String(format: "0x%02X", $0) })")
+            print("❌ [FRAME] Invalid JPEG header: \(jpegHeader.map { String(format: "0x%02X", $0) })")
             // Debug: Print first 16 bytes to see what we're getting
             let firstBytes = completeJpegData.prefix(16)
-            print("First 16 bytes: \(firstBytes.map { String(format: "0x%02X", $0) })")
+            print("🔍 [FRAME] First 16 bytes: \(firstBytes.map { String(format: "0x%02X", $0) })")
             return
         }
         
@@ -446,37 +735,37 @@ class NTRClient: ObservableObject {
                 // Fix rotation - 3DS screens are typically rotated 90 degrees clockwise
                 let rotatedImage = self.fixImageRotation(image)
                 
-                // Store frame by screen for debugging
+                // Store frame by screen separately like cuteNTR-OSX
                 if screen == 1 {
                     self.lastTopFrame = rotatedImage
+                    self.topFrameCounter += 1
+                    print("📱 [TOP] Frame \(self.topFrameCounter) received and stored")
                 } else if screen == 2 {
                     self.lastBottomFrame = rotatedImage
+                    self.bottomFrameCounter += 1
+                    print("📱 [BOTTOM] Frame \(self.bottomFrameCounter) received and stored")
                 }
                 
-                // Show both screens if debugging
-                if self.effectiveDisplayScreen == 0 {
-                    // Create a combined image showing both screens
-                    if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame) {
-                        self.currentFrame = combinedImage
-                    } else {
-                        // Fallback to showing the most recent frame
-                        self.currentFrame = rotatedImage
-                    }
+                // Create combined display showing both screens
+                if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame) {
+                    self.currentFrame = combinedImage
+                    print("🖼️ [DISPLAY] Combined image created and displayed")
                 } else {
-                    // Show single screen as before
+                    // Fallback to showing the most recent frame
                     self.currentFrame = rotatedImage
+                    print("🖼️ [DISPLAY] Fallback to single frame display")
                 }
                 
                 self.frameCounter += 1
-                print("Successfully created image from frame \(frameId) (screen \(screen))")
+                print("✅ [FRAME] Successfully created image from frame \(frameId) (screen \(screen))")
             }
         } else {
-            print("Failed to create image from JPEG data (size: \(completeJpegData.count))")
+            print("❌ [FRAME] Failed to create image from JPEG data (size: \(completeJpegData.count))")
             // Debug: Save the data to see what we're getting
             if let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
                 let debugFile = documentsPath.appendingPathComponent("debug_frame_\(frameId).jpg")
                 try? completeJpegData.write(to: debugFile)
-                print("Saved debug frame to: \(debugFile.path)")
+                print("💾 [DEBUG] Saved debug frame to: \(debugFile.path)")
             }
         }
     }
@@ -510,6 +799,18 @@ class NTRClient: ObservableObject {
         // Draw top screen on the left
         if let topFrame = topFrame {
             topFrame.draw(at: CGPoint(x: 0, y: 0))
+            
+            // Add frame counter overlay
+            let text = "TOP: \(topFrameRate) FPS"
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: UIColor.white,
+                .font: UIFont.systemFont(ofSize: 12),
+                .strokeColor: UIColor.black,
+                .strokeWidth: -2.0
+            ]
+            let textSize = text.size(withAttributes: attributes)
+            let textRect = CGRect(x: 5, y: 5, width: textSize.width, height: textSize.height)
+            text.draw(in: textRect, withAttributes: attributes)
         } else {
             // Draw placeholder for top screen
             let placeholderRect = CGRect(x: 0, y: 0, width: topWidth, height: topHeight)
@@ -533,6 +834,18 @@ class NTRClient: ObservableObject {
         // Draw bottom screen on the right
         if let bottomFrame = bottomFrame {
             bottomFrame.draw(at: CGPoint(x: topWidth, y: 0))
+            
+            // Add frame counter overlay
+            let text = "BOTTOM: \(bottomFrameRate) FPS"
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: UIColor.white,
+                .font: UIFont.systemFont(ofSize: 12),
+                .strokeColor: UIColor.black,
+                .strokeWidth: -2.0
+            ]
+            let textSize = text.size(withAttributes: attributes)
+            let textRect = CGRect(x: topWidth + 5, y: 5, width: textSize.width, height: textSize.height)
+            text.draw(in: textRect, withAttributes: attributes)
         } else {
             // Draw placeholder for bottom screen
             let placeholderRect = CGRect(x: topWidth, y: 0, width: bottomWidth, height: bottomHeight)
@@ -575,16 +888,22 @@ class NTRClient: ObservableObject {
         fpsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             DispatchQueue.main.async {
                 self?.frameRate = self?.frameCounter ?? 0
+                self?.topFrameRate = self?.topFrameCounter ?? 0
+                self?.bottomFrameRate = self?.bottomFrameCounter ?? 0
                 self?.frameCounter = 0
+                self?.topFrameCounter = 0
+                self?.bottomFrameCounter = 0
             }
         }
     }
     
     func disconnect() {
+        print("🛑 [DISCONNECT] Disconnecting from 3DS...")
         commandConnection?.cancel()
         isVideoReceiving = false
         
         if videoSocket != -1 {
+            print("🛑 [VIDEO] Closing UDP video socket")
             close(videoSocket)
             videoSocket = -1
         }
@@ -596,8 +915,19 @@ class NTRClient: ObservableObject {
         
         isConnected = false
         isStreaming = false
+        hasDetectedStream = false  // Reset detection flag
         connectionStatus = "Disconnected"
         frameRate = 0
-        frameBuffer.removeAll()
+        topFrameBuffer.removeAll()
+        bottomFrameBuffer.removeAll()
+        print("✅ [DISCONNECT] Disconnection complete")
+    }
+    
+    func disconnectCommandOnly() {
+        print("🛑 [COMMAND] Disconnecting command connection only (keeping UDP video socket open)...")
+        commandConnection?.cancel()
+        commandConnection = nil
+        isConnected = false
+        print("✅ [COMMAND] Command connection closed")
     }
 }

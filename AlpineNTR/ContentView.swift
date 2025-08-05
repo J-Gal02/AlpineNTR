@@ -215,15 +215,28 @@ struct ConnectionView: View {
                     .cornerRadius(12)
                     
                 } else if !ntrClient.isStreaming {
-                    Button("Start Streaming") {
-                        ntrClient.initializeRemoteplay()
+                    // Show both Connect and Reconnect options
+                    VStack(spacing: 10) {
+                        Button("Start Streaming") {
+                            ntrClient.initializeRemoteplay()
+                        }
+                        .font(.headline)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(Color.green)
+                        .cornerRadius(12)
+                        
+                        Button("Reconnect (Check Existing Stream)") {
+                            ntrClient.reconnect()
+                        }
+                        .font(.subheadline)
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding()
+                        .background(Color.orange)
+                        .cornerRadius(12)
                     }
-                    .font(.headline)
-                    .foregroundColor(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding()
-                    .background(Color.green)
-                    .cornerRadius(12)
                     
                 } else {
                     Button("Disconnect") {
