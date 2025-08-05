@@ -9,58 +9,255 @@ import SwiftUI
 import SwiftData
 
 struct ContentView: View {
-    @Environment(\.modelContext) private var modelContext
-    @Query private var items: [Item]
-
+    @StateObject private var ntrClient = NTRClient()
+    @State private var showSettings = false
+    
     var body: some View {
-        NavigationSplitView {
-            List {
-                ForEach(items) { item in
-                    NavigationLink {
-                        Text("Item at \(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))")
-                    } label: {
-                        Text(item.timestamp, format: Date.FormatStyle(date: .numeric, time: .standard))
-                    }
-                }
-                .onDelete(perform: deleteItems)
-            }
-#if os(macOS)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200)
-#endif
-            .toolbar {
-#if os(iOS)
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    EditButton()
-                }
-#endif
-                ToolbarItem {
-                    Button(action: addItem) {
-                        Label("Add Item", systemImage: "plus")
-                    }
-                }
-            }
-        } detail: {
-            Text("Select an item")
-        }
-    }
-
-    private func addItem() {
-        withAnimation {
-            let newItem = Item(timestamp: Date())
-            modelContext.insert(newItem)
-        }
-    }
-
-    private func deleteItems(offsets: IndexSet) {
-        withAnimation {
-            for index in offsets {
-                modelContext.delete(items[index])
+        ZStack {
+            Color.black.ignoresSafeArea()
+            
+            if ntrClient.isStreaming {
+                // Fullscreen streaming view
+                StreamingView(ntrClient: ntrClient)
+            } else {
+                // Connection and settings view
+                ConnectionView(ntrClient: ntrClient, showSettings: $showSettings)
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 
-#Preview {
-    ContentView()
-        .modelContainer(for: Item.self, inMemory: true)
+// MARK: - Streaming View (Fullscreen)
+
+struct StreamingView: View {
+    @ObservedObject var ntrClient: NTRClient
+    @State private var dragLocation: CGPoint = .zero
+    @State private var isDragging = false
+    
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                // 3DS Screen Display
+                if let frame = ntrClient.currentFrame {
+                    Image(uiImage: frame)
+                        .resizable()
+                        .aspectRatio(400/240, contentMode: .fit) // 3DS top screen ratio
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black)
+                } else {
+                    // Placeholder when no frame
+                    Rectangle()
+                        .fill(Color.gray.opacity(0.3))
+                        .aspectRatio(400/240, contentMode: .fit)
+                        .overlay(
+                            Text("Waiting for video stream...")
+                                .foregroundColor(.white)
+                        )
+                }
+                
+                // Touch overlay for input
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                let x = value.location.x / geometry.size.width
+                                let y = value.location.y / geometry.size.height
+                                ntrClient.sendTouchInput(x: x, y: y, isPressed: true)
+                                isDragging = true
+                            }
+                            .onEnded { value in
+                                let x = value.location.x / geometry.size.width
+                                let y = value.location.y / geometry.size.height
+                                ntrClient.sendTouchInput(x: x, y: y, isPressed: false)
+                                isDragging = false
+                            }
+                    )
+                
+                // Status overlay (top)
+                VStack {
+                    HStack {
+                        Text("\(ntrClient.frameRate) FPS")
+                            .font(.caption)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.7))
+                            .cornerRadius(8)
+                        
+                        Spacer()
+                        
+                        Button("Disconnect") {
+                            ntrClient.disconnect()
+                        }
+                        .font(.caption)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color.red.opacity(0.8))
+                        .cornerRadius(8)
+                    }
+                    .padding()
+                    
+                    Spacer()
+                }
+            }
+        }
+        .navigationBarHidden(true)
+        .statusBarHidden()
+    }
+}
+
+// MARK: - Connection View
+
+struct ConnectionView: View {
+    @ObservedObject var ntrClient: NTRClient
+    @Binding var showSettings: Bool
+    
+    var body: some View {
+        VStack(spacing: 20) {
+            // Header
+            VStack {
+                Image(systemName: "gamecontroller")
+                    .font(.system(size: 60))
+                    .foregroundColor(.blue)
+                
+                Text("NTR Stream Viewer")
+                    .font(.largeTitle)
+                    .fontWeight(.bold)
+                    .foregroundColor(.white)
+                
+                Text("Connect to your New 3DS running NTR CFW")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.top, 50)
+            
+            Spacer()
+            
+            // Connection Status
+            VStack(spacing: 10) {
+                HStack {
+                    Circle()
+                        .fill(ntrClient.isConnected ? Color.green : Color.red)
+                        .frame(width: 12, height: 12)
+                    
+                    Text(ntrClient.connectionStatus)
+                        .foregroundColor(.white)
+                        .font(.headline)
+                }
+                
+                if ntrClient.isConnected && ntrClient.frameRate > 0 {
+                    Text("\(ntrClient.frameRate) FPS")
+                        .foregroundColor(.gray)
+                        .font(.subheadline)
+                }
+            }
+            
+            // Settings Section
+            if showSettings || !ntrClient.isConnected {
+                VStack(spacing: 15) {
+                    // IP Address
+                    VStack(alignment: .leading) {
+                        Text("3DS IP Address")
+                            .foregroundColor(.white)
+                            .font(.caption)
+                        
+                        TextField("192.168.1.100", text: $ntrClient.ipAddress)
+                            .textFieldStyle(RoundedBorderTextFieldStyle())
+                            .disabled(ntrClient.isConnected)
+                    }
+                    
+                    // Quality Slider
+                    VStack(alignment: .leading) {
+                        Text("Quality: \(Int(ntrClient.quality))%")
+                            .foregroundColor(.white)
+                            .font(.caption)
+                        
+                        Slider(value: $ntrClient.quality, in: 10...100, step: 1)
+                            .disabled(ntrClient.isStreaming)
+                    }
+                    
+                    // Priority Settings
+                    VStack(alignment: .leading) {
+                        Text("Priority Screen")
+                            .foregroundColor(.white)
+                            .font(.caption)
+                        
+                        Picker("Priority Screen", selection: $ntrClient.priorityMode) {
+                            Text("Top Screen").tag(1)
+                            Text("Bottom Screen").tag(0)
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        .disabled(ntrClient.isStreaming)
+                    }
+                }
+                .padding()
+                .background(Color.gray.opacity(0.2))
+                .cornerRadius(12)
+            }
+            
+            Spacer()
+            
+            // Action Buttons
+            VStack(spacing: 15) {
+                if !ntrClient.isConnected {
+                    Button("Connect to 3DS") {
+                        ntrClient.connect()
+                    }
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.blue)
+                    .cornerRadius(12)
+                    
+                } else if !ntrClient.isStreaming {
+                    Button("Start Streaming") {
+                        ntrClient.initializeRemoteplay()
+                    }
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.green)
+                    .cornerRadius(12)
+                    
+                } else {
+                    Button("Disconnect") {
+                        ntrClient.disconnect()
+                    }
+                    .font(.headline)
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding()
+                    .background(Color.red)
+                    .cornerRadius(12)
+                }
+                
+                // Settings Toggle
+                if ntrClient.isConnected && !ntrClient.isStreaming {
+                    Button(showSettings ? "Hide Settings" : "Show Settings") {
+                        showSettings.toggle()
+                    }
+                    .font(.subheadline)
+                    .foregroundColor(.blue)
+                }
+            }
+            
+            // Error Message
+            if !ntrClient.errorMessage.isEmpty {
+                Text(ntrClient.errorMessage)
+                    .foregroundColor(.red)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .background(Color.red.opacity(0.2))
+                    .cornerRadius(8)
+            }
+        }
+        .padding()
+    }
 }
