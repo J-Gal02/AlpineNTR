@@ -38,6 +38,10 @@ class NTRClient: ObservableObject {
     @Published var errorMessage: String = ""
     @Published var currentFrame: UIImage?
     
+    // Track last frame from each screen for debugging
+    private var lastTopFrame: UIImage?
+    private var lastBottomFrame: UIImage?
+    
     // Connection settings
     @Published var ipAddress: String = "192.168.5.134"
     @Published var quality: Double = 90
@@ -46,11 +50,10 @@ class NTRClient: ObservableObject {
     @Published var qosValue: Double = 20
     @Published var displayScreen: Int = 1  // 1 = top screen, 2 = bottom screen (based on actual 3DS values)
     
-    // Computed property to automatically match display screen to priority
+    // Show both screens simultaneously for debugging
     private var effectiveDisplayScreen: Int {
-        // When priority is top screen (1), display top screen (1)
-        // When priority is bottom screen (0), display bottom screen (2)
-        return priorityMode == 1 ? 1 : 2
+        // Temporarily show all screens (0 = show all, 1 = top only, 2 = bottom only)
+        return 0  // Show all screens
     }
     
     // Network connections
@@ -104,6 +107,17 @@ class NTRClient: ObservableObject {
             isConnected = true
             setupVideoConnection()
             
+            // Follow cuteNTR-OSX pattern: send Hello command first, then PidList
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self.sendHelloCommand()
+            }
+            
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                self.sendPidListCommand()
+            }
+            
+
+            
         case .failed(let error):
             connectionStatus = "Connection Failed"
             errorMessage = "Failed to connect: \(error.localizedDescription)"
@@ -123,7 +137,7 @@ class NTRClient: ObservableObject {
         videoSocket = socket(AF_INET, SOCK_DGRAM, 0)
         if videoSocket == -1 {
             DispatchQueue.main.async {
-                self.errorMessage = "Failed to create video socket"
+                self.errorMessage = "Failed to create video socket: \(errno)"
             }
             return
         }
@@ -145,9 +159,11 @@ class NTRClient: ObservableObject {
         }
         
         if bindResult == -1 {
+            let errorCode = errno
             DispatchQueue.main.async {
-                self.errorMessage = "Failed to bind video socket"
+                self.errorMessage = "Failed to bind video socket: \(errorCode) - \(String(cString: strerror(errorCode)))"
             }
+            print("Video socket bind failed with error: \(errorCode)")
             close(videoSocket)
             videoSocket = -1
             return
@@ -183,30 +199,139 @@ class NTRClient: ObservableObject {
         }
     }
     
+    private func sendHelloCommand() {
+        guard let connection = commandConnection else { return }
+        
+        print("Sending Hello command (command 3)")
+        
+        // Build Hello packet (command 3)
+        var packet = Data()
+        
+        // Magic number (0x12345678) - 4 bytes
+        packet.append(contentsOf: [0x78, 0x56, 0x34, 0x12])
+        
+        // Sequence number (incremented by 1000) - 4 bytes
+        let sequence: UInt32 = 1500
+        packet.append(contentsOf: withUnsafeBytes(of: sequence.littleEndian) { Array($0) })
+        
+        // Type (0) - 4 bytes
+        let type: UInt32 = 0
+        packet.append(contentsOf: withUnsafeBytes(of: type.littleEndian) { Array($0) })
+        
+        // Command (3 for Hello) - 4 bytes
+        let command: UInt32 = 3
+        packet.append(contentsOf: withUnsafeBytes(of: command.littleEndian) { Array($0) })
+        
+        // Remaining 17 uint32_t values (68 bytes) - all zeros
+        let zero: UInt32 = 0
+        for _ in 0..<17 {
+            packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        }
+        
+        // Data length (0) - 4 bytes
+        packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        
+        // Send packet
+        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+            if let error = error {
+                print("Hello command failed: \(error)")
+            } else {
+                print("Hello command sent successfully")
+            }
+        })
+    }
+    
+    private func sendPidListCommand() {
+        guard let connection = commandConnection else { return }
+        
+        print("Sending PidList command (following cuteNTR-OSX pattern)")
+        
+        // Build PidList packet (command 5)
+        var packet = Data()
+        
+        // Magic number (0x12345678) - 4 bytes
+        packet.append(contentsOf: [0x78, 0x56, 0x34, 0x12])
+        
+        // Sequence number (incremented by 1000) - 4 bytes
+        let sequence: UInt32 = 2000
+        packet.append(contentsOf: withUnsafeBytes(of: sequence.littleEndian) { Array($0) })
+        
+        // Type (0) - 4 bytes
+        let type: UInt32 = 0
+        packet.append(contentsOf: withUnsafeBytes(of: type.littleEndian) { Array($0) })
+        
+        // Command (5 for PidList) - 4 bytes
+        let command: UInt32 = 5
+        packet.append(contentsOf: withUnsafeBytes(of: command.littleEndian) { Array($0) })
+        
+        // Remaining 17 uint32_t values (68 bytes) - all zeros
+        let zero: UInt32 = 0
+        for _ in 0..<17 {
+            packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        }
+        
+        // Data length (0) - 4 bytes
+        packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        
+        // Send packet
+        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+            if let error = error {
+                print("PidList command failed: \(error)")
+            } else {
+                print("PidList command sent successfully")
+            }
+        })
+    }
+    
     func initializeRemoteplay() {
         guard let connection = commandConnection else { return }
         
         connectionStatus = "Initializing streaming..."
         
-        // Build NTR initialization packet
+        // Build NTR initialization packet based on cuteNTR-OSX implementation
+        // Packet structure: 21 uint32_t values (84 bytes total)
         var packet = Data()
         
-        // Base packet header (NTR protocol header)
-        let baseHeader: [UInt8] = [
-            0x78, 0x56, 0x34, 0x12, 0xB8, 0x0B, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x85, 0x03, 0x00, 0x00
-        ]
-        packet.append(contentsOf: baseHeader)
+        // Magic number (0x12345678) - 4 bytes
+        packet.append(contentsOf: [0x78, 0x56, 0x34, 0x12])
         
-        // Parameters
-        packet.append(UInt8(priorityFactor))
-        packet.append(UInt8(priorityMode))
-        packet.append(contentsOf: [0x00, 0x00])
-        packet.append(UInt8(quality))
-        packet.append(contentsOf: Array(repeating: 0x00, count: 6))
-        packet.append(UInt8(qosValue * 2))
+        // Sequence number (incremented by 1000) - 4 bytes
+        let sequence: UInt32 = 3000
+        packet.append(contentsOf: withUnsafeBytes(of: sequence.littleEndian) { Array($0) })
         
-        print("Sending initialization packet - Size: \(packet.count), Quality: \(quality), Priority: \(priorityMode)")
+        // Type (0) - 4 bytes
+        let type: UInt32 = 0
+        packet.append(contentsOf: withUnsafeBytes(of: type.littleEndian) { Array($0) })
+        
+        // Command (901 for remote play) - 4 bytes
+        let command: UInt32 = 901
+        packet.append(contentsOf: withUnsafeBytes(of: command.littleEndian) { Array($0) })
+        
+        // Priority: (mode << 8) | prifact - 4 bytes
+        let priority: UInt32 = (UInt32(priorityMode) << 8) | UInt32(priorityFactor)
+        packet.append(contentsOf: withUnsafeBytes(of: priority.littleEndian) { Array($0) })
+        
+        // JPEG quality - 4 bytes
+        let jpegQuality: UInt32 = UInt32(quality)
+        packet.append(contentsOf: withUnsafeBytes(of: jpegQuality.littleEndian) { Array($0) })
+        
+        // QoS value (shifted by 17) - 4 bytes
+        let qosValueShifted: UInt32 = UInt32(qosValue) << 17
+        packet.append(contentsOf: withUnsafeBytes(of: qosValueShifted.littleEndian) { Array($0) })
+        
+        // Zero padding - 4 bytes
+        let zero: UInt32 = 0
+        packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        
+        // Remaining 13 uint32_t values (52 bytes) - all zeros
+        for _ in 0..<13 {
+            packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        }
+        
+        // Data length (0) - 4 bytes
+        packet.append(contentsOf: withUnsafeBytes(of: zero.littleEndian) { Array($0) })
+        
+        print("Sending initialization packet - Size: \(packet.count), Quality: \(quality), Priority: \(priorityMode), Command: 901")
         
         // Send packet
         connection.send(content: packet, completion: .contentProcessed { [weak self] error in
@@ -272,14 +397,19 @@ class NTRClient: ObservableObject {
     private func assembleAndDisplayFrame(frameId: UInt8, screen: UInt8) {
         guard let packets = frameBuffer[frameId] else { return }
         
-        // Filter by screen - only display the screen we want
-        if screen != effectiveDisplayScreen {
-            print("Skipping frame \(frameId) from screen \(screen) (wanting screen \(effectiveDisplayScreen), priority: \(priorityMode))")
-            frameBuffer.removeValue(forKey: frameId)
-            return
+        // Show all screens for debugging
+        if effectiveDisplayScreen == 0 {
+            // Show all screens
+            print("DEBUG: Processing frame \(frameId) from screen \(screen) (showing all screens, priority: \(priorityMode))")
+        } else {
+            // Filter by specific screen
+            if screen != effectiveDisplayScreen {
+                print("DEBUG: Skipping frame \(frameId) from screen \(screen) (wanting screen \(effectiveDisplayScreen), priority: \(priorityMode))")
+                frameBuffer.removeValue(forKey: frameId)
+                return
+            }
+            print("DEBUG: Processing frame \(frameId) from screen \(screen) (effective display: \(effectiveDisplayScreen), priority: \(priorityMode))")
         }
-        
-        print("Processing frame \(frameId) from screen \(screen) (matches display screen \(effectiveDisplayScreen))")
         
         let sortedPackets = packets.sorted { $0.key < $1.key }
         var completeJpegData = Data()
@@ -315,7 +445,28 @@ class NTRClient: ObservableObject {
             DispatchQueue.main.async {
                 // Fix rotation - 3DS screens are typically rotated 90 degrees clockwise
                 let rotatedImage = self.fixImageRotation(image)
-                self.currentFrame = rotatedImage
+                
+                // Store frame by screen for debugging
+                if screen == 1 {
+                    self.lastTopFrame = rotatedImage
+                } else if screen == 2 {
+                    self.lastBottomFrame = rotatedImage
+                }
+                
+                // Show both screens if debugging
+                if self.effectiveDisplayScreen == 0 {
+                    // Create a combined image showing both screens
+                    if let combinedImage = self.createCombinedImage(topFrame: self.lastTopFrame, bottomFrame: self.lastBottomFrame) {
+                        self.currentFrame = combinedImage
+                    } else {
+                        // Fallback to showing the most recent frame
+                        self.currentFrame = rotatedImage
+                    }
+                } else {
+                    // Show single screen as before
+                    self.currentFrame = rotatedImage
+                }
+                
                 self.frameCounter += 1
                 print("Successfully created image from frame \(frameId) (screen \(screen))")
             }
@@ -331,10 +482,78 @@ class NTRClient: ObservableObject {
     }
     
     private func fixImageRotation(_ image: UIImage) -> UIImage {
-        // 3DS screens are typically rotated 90 degrees clockwise
-        // We need to rotate them back to the correct orientation
+        // Based on cuteNTR-OSX implementation, 3DS screens need 90-degree counter-clockwise rotation
+        // QTransform xform(0, -1, 1, 0, 0, 0) = 90° counter-clockwise
         let rotatedImage = UIImage(cgImage: image.cgImage!, scale: image.scale, orientation: .left)
         return rotatedImage
+    }
+    
+    private func createCombinedImage(topFrame: UIImage?, bottomFrame: UIImage?) -> UIImage? {
+        // Create a combined image showing both screens side by side
+        let topWidth: CGFloat = topFrame?.size.width ?? 400
+        let topHeight: CGFloat = topFrame?.size.height ?? 240
+        let bottomWidth: CGFloat = bottomFrame?.size.width ?? 320
+        let bottomHeight: CGFloat = bottomFrame?.size.height ?? 240
+        
+        let combinedWidth = topWidth + bottomWidth
+        let combinedHeight = max(topHeight, bottomHeight)
+        
+        UIGraphicsBeginImageContextWithOptions(CGSize(width: combinedWidth, height: combinedHeight), false, 0)
+        defer { UIGraphicsEndImageContext() }
+        
+        guard let context = UIGraphicsGetCurrentContext() else { return nil }
+        
+        // Draw background
+        context.setFillColor(UIColor.black.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: combinedWidth, height: combinedHeight))
+        
+        // Draw top screen on the left
+        if let topFrame = topFrame {
+            topFrame.draw(at: CGPoint(x: 0, y: 0))
+        } else {
+            // Draw placeholder for top screen
+            let placeholderRect = CGRect(x: 0, y: 0, width: topWidth, height: topHeight)
+            context.setFillColor(UIColor.gray.cgColor)
+            context.fill(placeholderRect)
+            
+            // Add text label
+            let text = "TOP SCREEN (NO DATA)"
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: UIColor.white,
+                .font: UIFont.systemFont(ofSize: 16)
+            ]
+            let textSize = text.size(withAttributes: attributes)
+            let textRect = CGRect(x: (topWidth - textSize.width) / 2, 
+                                y: (topHeight - textSize.height) / 2, 
+                                width: textSize.width, 
+                                height: textSize.height)
+            text.draw(in: textRect, withAttributes: attributes)
+        }
+        
+        // Draw bottom screen on the right
+        if let bottomFrame = bottomFrame {
+            bottomFrame.draw(at: CGPoint(x: topWidth, y: 0))
+        } else {
+            // Draw placeholder for bottom screen
+            let placeholderRect = CGRect(x: topWidth, y: 0, width: bottomWidth, height: bottomHeight)
+            context.setFillColor(UIColor.gray.cgColor)
+            context.fill(placeholderRect)
+            
+            // Add text label
+            let text = "BOTTOM SCREEN (NO DATA)"
+            let attributes: [NSAttributedString.Key: Any] = [
+                .foregroundColor: UIColor.white,
+                .font: UIFont.systemFont(ofSize: 16)
+            ]
+            let textSize = text.size(withAttributes: attributes)
+            let textRect = CGRect(x: topWidth + (bottomWidth - textSize.width) / 2, 
+                                y: (bottomHeight - textSize.height) / 2, 
+                                width: textSize.width, 
+                                height: textSize.height)
+            text.draw(in: textRect, withAttributes: attributes)
+        }
+        
+        return UIGraphicsGetImageFromCurrentImageContext()
     }
     
     func sendTouchInput(x: Double, y: Double, isPressed: Bool) {
