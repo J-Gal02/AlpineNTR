@@ -335,7 +335,7 @@ class NTRClient: ObservableObject {
         
         // Send packet
         print("📤 [COMMAND] Sending Hello packet...")
-        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+        connection.send(content: packet, completion: .contentProcessed { error in
             if let error = error {
                 print("❌ [COMMAND] Hello command failed: \(error)")
             } else {
@@ -381,7 +381,7 @@ class NTRClient: ObservableObject {
         
         // Send packet
         print("📤 [COMMAND] Sending PidList packet...")
-        connection.send(content: packet, completion: .contentProcessed { [weak self] error in
+        connection.send(content: packet, completion: .contentProcessed { error in
             if let error = error {
                 print("❌ [COMMAND] PidList command failed: \(error)")
             } else {
@@ -527,8 +527,8 @@ class NTRClient: ObservableObject {
             var packetReceived = false
             
             // Set non-blocking mode on existing socket
-            var flags = fcntl(videoSocket, F_GETFL, 0)
-            fcntl(videoSocket, F_SETFL, flags | O_NONBLOCK)
+            let flags = fcntl(videoSocket, F_GETFL, 0)
+            _ = fcntl(videoSocket, F_SETFL, flags | O_NONBLOCK)
             
             DispatchQueue.global(qos: .userInteractive).async {
                 while Date().timeIntervalSince(startTime) < 2.0 && !packetReceived {
@@ -605,8 +605,8 @@ class NTRClient: ObservableObject {
         }
         
         // Set non-blocking mode
-        var flags = fcntl(checkSocket, F_GETFL, 0)
-        fcntl(checkSocket, F_SETFL, flags | O_NONBLOCK)
+        let flags = fcntl(checkSocket, F_GETFL, 0)
+        _ = fcntl(checkSocket, F_SETFL, flags | O_NONBLOCK)
         
         // Check for packets for 2 seconds
         var buffer = [UInt8](repeating: 0, count: 2048)
@@ -756,7 +756,7 @@ class NTRClient: ObservableObject {
         print("🔧 [FRAME] Assembling frame \(frameId) with \(sortedPackets.count) packets from screen \(screen)")
         print("📋 [FRAME] Packet numbers: \(sortedPackets.map { $0.key })")
         
-        for (packetNum, packetData) in sortedPackets {
+        for (_, packetData) in sortedPackets {
             completeJpegData.append(packetData)
         }
         
@@ -875,10 +875,22 @@ class NTRClient: ObservableObject {
         let combinedWidth = topWidth + bottomWidth
         let combinedHeight = max(topHeight, bottomHeight)
         
+        #if os(iOS) || os(tvOS)
         UIGraphicsBeginImageContextWithOptions(CGSize(width: combinedWidth, height: combinedHeight), false, 0)
         defer { UIGraphicsEndImageContext() }
         
         guard let context = UIGraphicsGetCurrentContext() else { return nil }
+        #elseif os(macOS)
+        // For macOS, we need to use NSImage and Core Graphics differently
+        let size = CGSize(width: combinedWidth, height: combinedHeight)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        guard let context = NSGraphicsContext.current?.cgContext else { 
+            image.unlockFocus()
+            return nil 
+        }
+        defer { image.unlockFocus() }
+        #endif
         
         // Draw background
         #if os(iOS) || os(tvOS)
@@ -890,7 +902,13 @@ class NTRClient: ObservableObject {
         
         // Draw top screen on the left
         if let topFrame = topFrame {
+            #if os(iOS) || os(tvOS)
             topFrame.draw(at: CGPoint(x: 0, y: 0))
+            #elseif os(macOS)
+            if let cgImage = topFrame.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                context.draw(cgImage, in: CGRect(x: 0, y: 0, width: topWidth, height: topHeight))
+            }
+            #endif
             
             // Add frame counter overlay
             let text = "TOP: \(topFrameRate) FPS"
@@ -945,7 +963,13 @@ class NTRClient: ObservableObject {
         
         // Draw bottom screen on the right
         if let bottomFrame = bottomFrame {
+            #if os(iOS) || os(tvOS)
             bottomFrame.draw(at: CGPoint(x: topWidth, y: 0))
+            #elseif os(macOS)
+            if let cgImage = bottomFrame.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                context.draw(cgImage, in: CGRect(x: topWidth, y: 0, width: bottomWidth, height: bottomHeight))
+            }
+            #endif
             
             // Add frame counter overlay
             let text = "BOTTOM: \(bottomFrameRate) FPS"
@@ -998,7 +1022,11 @@ class NTRClient: ObservableObject {
             text.draw(in: textRect, withAttributes: attributes)
         }
         
+        #if os(iOS) || os(tvOS)
         return UIGraphicsGetImageFromCurrentImageContext()
+        #elseif os(macOS)
+        return image
+        #endif
     }
     
     func sendTouchInput(x: Double, y: Double, isPressed: Bool) {
@@ -1033,8 +1061,8 @@ class NTRClient: ObservableObject {
     }
     
     private func cleanupOldFrameBuffers() {
-        let currentTime = Date()
-        let maxAge: TimeInterval = 5.0 // 5 seconds
+        _ = Date()
+        _ = 5.0 // 5 seconds
         
         // Clean up top frame buffer
         let oldTopFrames = topFrameBuffer.keys.filter { frameId in

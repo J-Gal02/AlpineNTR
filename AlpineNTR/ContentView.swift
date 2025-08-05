@@ -40,11 +40,19 @@ struct StreamingView: View {
             ZStack {
                 // 3DS Screen Display
                 if let frame = ntrClient.currentFrame {
+                    #if os(iOS) || os(tvOS)
                     Image(uiImage: frame)
                         .resizable()
                         .aspectRatio(400/240, contentMode: .fit) // 3DS top screen ratio
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.black)
+                    #elseif os(macOS)
+                    Image(nsImage: frame)
+                        .resizable()
+                        .aspectRatio(400/240, contentMode: .fit) // 3DS top screen ratio
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.black)
+                    #endif
                 } else {
                     // Placeholder when no frame
                     Rectangle()
@@ -106,9 +114,11 @@ struct StreamingView: View {
                 }
             }
         }
+        #if os(iOS) || os(tvOS)
         .navigationBarHidden(true)
         #if os(iOS)
         .statusBarHidden()
+        #endif
         #endif
     }
 }
